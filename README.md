@@ -81,3 +81,14 @@ The normal gates are network-independent. `npm run test:cached-palette-oracle` r
 ## Content And Legal Boundary
 
 Do not commit downloaded BeatSaver archives, audio, cover art, or community map payloads by default. Downloaded bytes are caller-local/transient unless a downstream approved persistence service stores them. Synthetic fixtures carry no third-party media.
+
+## License
+
+The code is [MIT](LICENSE), Copyright (c) 2026 Gambit Games LLC.
+
+Third-party files keep their own licenses:
+
+- `fflate` (MIT).
+- BeatSaver maps, audio and cover art belong to BeatSaver and the map authors. This repo bundles none of them; keep provider attribution and terms, and review map-level redistribution rights before committing or shipping any of it.
+
+AeroBeat, the AeroBeat logo and AeroBeat art are trademarks of Gambit Games LLC. The open-source license covers the code only and grants no right to use the AeroBeat name or branding; forks must use a different name.

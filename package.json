@@ -1,13 +1,14 @@
 {
   "name": "@aerobeat/web-vendor-beatsaver",
   "version": "0.1.0",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "sideEffects": false,
   "files": [
     "src/",
     "README.md",
-    "LICENSE.md",
+    "LICENSE",
     "docs/decisions/"
   ],
   "exports": {
