@@ -95,7 +95,7 @@ export class AeroBeatSaverVendorService {
       const bytes = await this.transport.getBytes(new URL(version.downloadUrl), { signal: options.signal, onProgress: options.onProgress, maxBytes: this.maxDownloadBytes });
       options.signal?.throwIfAborted();
       const archiveSha1 = await sha1ArchiveHexCooperative(bytes, { signal: options.signal });
-      const source = await inspectBeatSaverArchive(bytes, { limits: this.archiveLimits });
+      const source = await inspectBeatSaverArchive(bytes, { limits: this.archiveLimits, signal: options.signal });
       const sourceHash = await computeBeatSaverMapHash(source, { signal: options.signal });
       options.signal?.throwIfAborted();
       if (sourceHash !== version.hash) {
@@ -121,7 +121,7 @@ export class AeroBeatSaverVendorService {
       if (bytes.byteLength > this.maxDownloadBytes) throw new BeatSaverVendorError("archive", "Local BeatSaver archive exceeds byte limit", { details: { size: bytes.byteLength, maximum: this.maxDownloadBytes } });
       const archiveSha1 = await sha1ArchiveHexCooperative(bytes, { signal: options.signal });
       options.signal?.throwIfAborted();
-      const source = await inspectBeatSaverArchive(bytes, { limits: this.archiveLimits });
+      const source = await inspectBeatSaverArchive(bytes, { limits: this.archiveLimits, signal: options.signal });
       const sourceHash = await computeBeatSaverMapHash(source, { signal: options.signal });
       options.signal?.throwIfAborted();
       return Object.freeze({ providerId: "beatsaver", sourceHash, archiveSha1, source });
@@ -133,10 +133,11 @@ export class AeroBeatSaverVendorService {
    * local ZIP can be converted again without the archive and without extra storage.
    *
    * @param {readonly Readonly<{path: string, bytes: Uint8Array}>[]} entries Cached entries.
+   * @param {{signal?: AbortSignal}} [options] Cancellation.
    * @returns {Promise<BeatSaverSourceBundle>} Rebuilt source.
    */
-  async rebuildSourceFromEntries(entries) {
-    return this.run("local-rebuild", async () => rebuildSourceFromEntries(entries));
+  async rebuildSourceFromEntries(entries, options = {}) {
+    return this.run("local-rebuild", async () => rebuildSourceFromEntries(entries, options));
   }
 
   /**

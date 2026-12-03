@@ -32,23 +32,25 @@ const standardDifficultyByToken = Object.freeze({ easy: "Easy", normal: "Normal"
  * Inspect untrusted BeatSaver ZIP bytes and expose provider-neutral source data.
  *
  * @param {Blob | ArrayBuffer | Uint8Array} input Archive input.
- * @param {{limits?: Partial<BeatSaverArchiveLimits>}} [options] Limits.
+ * @param {{limits?: Partial<BeatSaverArchiveLimits>, signal?: AbortSignal}} [options] Limits and cancellation.
  * @returns {Promise<BeatSaverSourceBundle>} Safe source bundle.
  */
 export async function inspectBeatSaverArchive(input, options = {}) {
   const limits = normalizeLimits(options.limits);
   const archiveBytes = await readInput(input);
   if (archiveBytes.byteLength > limits.maxArchiveBytes) failArchive("Archive exceeds byte limit", { size: archiveBytes.byteLength, maximum: limits.maxArchiveBytes });
+  const checkpoint = createHashCheckpoint(options.signal);
+  await checkpoint();
   const centralEntries = parseCentralDirectory(archiveBytes, limits);
   /** @type {Map<string, Uint8Array>} */
   const dataByPath = new Map();
   let actualExpandedTotal = 0;
   for (const entry of centralEntries) {
     if (entry.directory) continue;
-    const bytes = inflateArchiveEntry(archiveBytes, entry, limits);
+    const bytes = await inflateArchiveEntry(archiveBytes, entry, limits, checkpoint);
     actualExpandedTotal += bytes.byteLength;
     if (actualExpandedTotal > limits.maxExpandedBytes) failArchive("Archive exceeds actual expanded byte limit", { size: actualExpandedTotal });
-    if (crc32(bytes) !== entry.crc32) failArchive("ZIP entry CRC-32 does not match central directory", { path: entry.path });
+    if (await crc32(bytes, checkpoint) !== entry.crc32) failArchive("ZIP entry CRC-32 does not match central directory", { path: entry.path });
     dataByPath.set(pathKey(entry.path), bytes);
   }
   const infoEntries = centralEntries.filter((entry) => entry.infoDat && !entry.directory);
@@ -58,7 +60,8 @@ export async function inspectBeatSaverArchive(input, options = {}) {
   const infoBytes = dataByPath.get(pathKey(infoEntry.path));
   if (infoBytes === undefined) failArchive("Info.dat could not be read");
   const info = parseJson(infoBytes, "Info.dat");
-  const manifest = buildSourceManifest(info, infoBytes, infoEntry.path, centralEntries, dataByPath, archiveBytes.byteLength);
+  const manifest = await buildSourceManifest(info, infoBytes, infoEntry.path, centralEntries, dataByPath, archiveBytes.byteLength, false, checkpoint);
+  await checkpoint();
   const availablePaths = Object.freeze(centralEntries.filter((entry) => !entry.directory).map((entry) => entry.path));
   return Object.freeze({
     manifest,
@@ -108,7 +111,7 @@ export function sha1ArchiveHex(bytes) {
 export async function sha1ArchiveHexCooperative(bytes, options = {}) {
   try {
     const hasher = new Sha1();
-    await updateSha1Chunks(hasher, bytes, createHashCheckpoint(options.signal));
+    await updateHashChunks(hasher, bytes, createHashCheckpoint(options.signal));
     return hasher.digestHex();
   } catch (error) { if (error instanceof BeatSaverVendorError) throw error; throw hashFailure(error); }
 }
@@ -125,8 +128,8 @@ function createHashCheckpoint(signal) {
     }
   };
 }
-/** @param {Sha1} hasher @param {Uint8Array} bytes @param {() => Promise<void>} checkpoint */
-async function updateSha1Chunks(hasher, bytes, checkpoint) {
+/** @param {Sha1 | Sha256} hasher @param {Uint8Array} bytes @param {() => Promise<void>} checkpoint */
+async function updateHashChunks(hasher, bytes, checkpoint) {
   for (let offset = 0; offset < bytes.byteLength; offset += 64 * 1024) {
     hasher.update(bytes.subarray(offset, offset + 64 * 1024));
     await checkpoint();
@@ -149,9 +152,16 @@ export async function computeBeatSaverMapHash(source, options = {}) {
     const hasher = new Sha1();
     // Snapshot the entire ordered stream before the first host gap. In particular,
     // v4 shared lightshow references remain repeated, never deduplicated.
-    const inputs = [source.manifest.infoPath, ...source.manifest.hashInputPaths].map((path) => source.readEntry(path).slice());
+    const paths = [source.manifest.infoPath, ...source.manifest.hashInputPaths];
+    /** @type {Map<string, Uint8Array>} */
+    const owned = new Map();
+    const inputs = paths.map((path) => {
+      let bytes = owned.get(path);
+      if (bytes === undefined) { bytes = source.readEntry(path).slice(); owned.set(path, bytes); }
+      return bytes;
+    });
     const checkpoint = createHashCheckpoint(options.signal);
-    for (const bytes of inputs) await updateSha1Chunks(hasher, bytes, checkpoint);
+    for (const bytes of inputs) await updateHashChunks(hasher, bytes, checkpoint);
     return hasher.digestHex();
   } catch (error) {
     if (error instanceof BeatSaverVendorError) throw error;
@@ -278,13 +288,17 @@ function parseCentralDirectory(bytes, limits) {
  * @param {readonly InternalArchiveEntry[]} entries Entries.
  * @param {ReadonlyMap<string, Uint8Array>} dataByPath Expanded entry bytes by normalized path.
  * @param {number} archiveBytes Archive bytes.
- * @returns {BeatSaverSourceManifest} Manifest.
+ * @param {boolean} missingCoverAllowed Whether a cached source may omit cover bytes.
+ * @param {() => Promise<void>} checkpoint Shared operation work budget.
+ * @returns {Promise<BeatSaverSourceManifest>} Manifest.
  */
-function buildSourceManifest(info, infoBytes, infoPath, entries, dataByPath, archiveBytes, missingCoverAllowed = false) {
+async function buildSourceManifest(info, infoBytes, infoPath, entries, dataByPath, archiveBytes, missingCoverAllowed, checkpoint) {
   const infoDeclaration = detectInfoFormat(info);
   const sourceFormatMajor = infoDeclaration.major;
   const infoFormat = /** @type {"v2" | "v4"} */ (`v${sourceFormatMajor}`);
-  const infoHash = `sha256:${new Sha256().update(infoBytes).digestHex()}`;
+  const infoHasher = new Sha256();
+  await updateHashChunks(infoHasher, infoBytes, checkpoint);
+  const infoHash = `sha256:${infoHasher.digestHex()}`;
   const song = optionalRecord(info.song);
   const audio = optionalRecord(info.audio);
   const difficultyPayloads = collectDifficultyPayloads(info);
@@ -337,7 +351,9 @@ function buildSourceManifest(info, infoBytes, infoPath, entries, dataByPath, arc
     if ((sourceFormatMajor === 2 && beatmapDeclaration.major === 4) || (sourceFormatMajor === 4 && beatmapDeclaration.major !== 4)) {
       throw new BeatSaverVendorError("unsupported", "Info.dat and referenced difficulty formats are incompatible");
     }
-    const difficultyHash = `sha256:${new Sha256().update(difficultyBytes).digestHex()}`;
+    const difficultyHasher = new Sha256();
+    await updateHashChunks(difficultyHasher, difficultyBytes, checkpoint);
+    const difficultyHash = `sha256:${difficultyHasher.digestHex()}`;
     const notePalette = resolveDifficultyNotePalette(info, payload, {
       infoFormat,
       infoVersion: infoDeclaration.version,
@@ -517,9 +533,10 @@ function unsupportedVersionDeclaration() {
  * an empty `coverPath`. `archiveBytes` reports the supplied byte total because no archive exists.
  *
  * @param {readonly Readonly<{path: string, bytes: Uint8Array}>[]} input Cached entries.
+ * @param {{signal?: AbortSignal}} [options] Cancellation.
  * @returns {Promise<BeatSaverSourceBundle>} Rebuilt source bundle.
  */
-export async function rebuildSourceFromEntries(input) {
+export async function rebuildSourceFromEntries(input, options = {}) {
   if (!Array.isArray(input) || input.length === 0) throw new BeatSaverVendorError("invalid_request", "Cached source entries are required");
   /** @type {Map<string, Uint8Array>} */
   const dataByPath = new Map();
@@ -534,7 +551,8 @@ export async function rebuildSourceFromEntries(input) {
     const path = normalizeEntryPath(rawPath);
     const key = pathKey(path);
     if (dataByPath.has(key)) throw new BeatSaverVendorError("invalid_request", "Cached source entry paths collide after case and Unicode normalization");
-    dataByPath.set(key, bytes);
+    // New asynchronous manifest work must never retain caller-owned cache views.
+    dataByPath.set(key, bytes.slice());
     const basename = path.slice(path.lastIndexOf("/") + 1);
     const extension = basename.includes(".") ? basename.slice(basename.lastIndexOf(".") + 1).toLowerCase() : "";
     // Only the descriptor fields the manifest builder reads are needed; no archive offsets exist.
@@ -556,7 +574,9 @@ export async function rebuildSourceFromEntries(input) {
   if (infoBytes === undefined) throw new BeatSaverVendorError("invalid_request", "Cached source Info.dat could not be read");
   const info = parseJson(infoBytes, "Info.dat");
   const totalBytes = records.reduce((sum, entry) => sum + Number(entry.expandedBytes), 0);
-  const manifest = buildSourceManifest(info, infoBytes, infoPath, /** @type {readonly InternalArchiveEntry[]} */ (/** @type {unknown} */ (entries)), dataByPath, totalBytes, true);
+  const checkpoint = createHashCheckpoint(options.signal);
+  const manifest = await buildSourceManifest(info, infoBytes, infoPath, /** @type {readonly InternalArchiveEntry[]} */ (/** @type {unknown} */ (entries)), dataByPath, totalBytes, true, checkpoint);
+  await checkpoint();
   const availablePaths = Object.freeze(records.map((entry) => String(entry.path)));
   return Object.freeze({
     manifest,
@@ -670,12 +690,17 @@ function validateExtraFields(extra, index) {
   }
 }
 
-/** @param {Uint8Array} archive Archive bytes. @param {InternalArchiveEntry} entry Entry. @param {BeatSaverArchiveLimits} limits Limits. @returns {Uint8Array} Expanded bytes. */
-function inflateArchiveEntry(archive, entry, limits) {
+/** @param {Uint8Array} archive Archive bytes. @param {InternalArchiveEntry} entry Entry. @param {BeatSaverArchiveLimits} limits Limits. @param {() => Promise<void>} checkpoint @returns {Promise<Uint8Array>} Expanded bytes. */
+async function inflateArchiveEntry(archive, entry, limits, checkpoint) {
   const compressed = archive.subarray(entry.dataOffset, entry.dataEnd);
   if (entry.compressionMethod === 0) {
     if (compressed.byteLength !== entry.expandedBytes) failArchive("Stored ZIP entry size differs from central directory", { path: entry.path });
-    return Uint8Array.from(compressed);
+    const bytes = new Uint8Array(compressed.byteLength);
+    for (let offset = 0; offset < compressed.byteLength; offset += 64 * 1024) {
+      bytes.set(compressed.subarray(offset, offset + 64 * 1024), offset);
+      await checkpoint();
+    }
+    return bytes;
   }
   /** @type {Uint8Array[]} */
   const chunks = [];
@@ -688,21 +713,38 @@ function inflateArchiveEntry(archive, entry, limits) {
   try {
     const chunkSize = 16 * 1024;
     if (compressed.byteLength === 0) inflater.push(compressed, true);
-    for (let offset = 0; offset < compressed.byteLength; offset += chunkSize) inflater.push(compressed.subarray(offset, Math.min(compressed.byteLength, offset + chunkSize)), offset + chunkSize >= compressed.byteLength);
+    for (let offset = 0; offset < compressed.byteLength; offset += chunkSize) {
+      inflater.push(compressed.subarray(offset, Math.min(compressed.byteLength, offset + chunkSize)), offset + chunkSize >= compressed.byteLength);
+      await checkpoint();
+    }
   } catch (error) {
     if (error instanceof BeatSaverVendorError) throw error;
     throw new BeatSaverVendorError("archive", "ZIP DEFLATE decompression failed", { cause: error, details: { path: entry.path } });
   }
   if (actualBytes !== entry.expandedBytes) failArchive("DEFLATE output size differs from central directory", { path: entry.path, size: actualBytes });
-  return concatenateBytes(chunks, actualBytes);
+  const bytes = new Uint8Array(actualBytes);
+  let position = 0;
+  for (const chunk of chunks) {
+    for (let offset = 0; offset < chunk.byteLength; offset += 64 * 1024) {
+      const part = chunk.subarray(offset, offset + 64 * 1024);
+      bytes.set(part, position); position += part.byteLength;
+      await checkpoint();
+    }
+  }
+  return bytes;
 }
 
-/** @param {readonly Uint8Array[]} chunks Chunks. @param {number} length Length. @returns {Uint8Array} Bytes. */
-function concatenateBytes(chunks, length) { const bytes = new Uint8Array(length); let offset = 0; for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; } return bytes; }
-
 const CRC32_TABLE = (() => { const table = new Uint32Array(256); for (let index = 0; index < 256; index += 1) { let value = index; for (let bit = 0; bit < 8; bit += 1) value = (value & 1) !== 0 ? 0xedb88320 ^ (value >>> 1) : value >>> 1; table[index] = value >>> 0; } return table; })();
-/** @param {Uint8Array} bytes Bytes. @returns {number} Unsigned CRC-32. */
-function crc32(bytes) { let value = 0xffffffff; for (const byte of bytes) value = (CRC32_TABLE[(value ^ byte) & 0xff] ?? 0) ^ (value >>> 8); return (value ^ 0xffffffff) >>> 0; }
+/** @param {Uint8Array} bytes Bytes. @param {() => Promise<void>} checkpoint @returns {Promise<number>} Unsigned CRC-32. */
+async function crc32(bytes, checkpoint) {
+  let value = 0xffffffff;
+  for (let offset = 0; offset < bytes.byteLength; offset += 64 * 1024) {
+    const end = Math.min(bytes.byteLength, offset + 64 * 1024);
+    for (let index = offset; index < end; index += 1) value = (CRC32_TABLE[(value ^ bytes[index]) & 0xff] ?? 0) ^ (value >>> 8);
+    await checkpoint();
+  }
+  return (value ^ 0xffffffff) >>> 0;
+}
 
 /** @param {DataView} view @returns {number} */
 function findEndOfCentralDirectory(view) {
