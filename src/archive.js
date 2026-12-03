@@ -101,6 +101,39 @@ export function sha1ArchiveHex(bytes) {
   }
 }
 
+/** Internal asynchronous acquisition path; the synchronous archive API stays unchanged.
+ * @param {Uint8Array} bytes Owned archive bytes.
+ * @param {{signal?: AbortSignal}} [options]
+ */
+export async function sha1ArchiveHexCooperative(bytes, options = {}) {
+  try {
+    const hasher = new Sha1();
+    await updateSha1Chunks(hasher, bytes, createHashCheckpoint(options.signal));
+    return hasher.digestHex();
+  } catch (error) { if (error instanceof BeatSaverVendorError) throw error; throw hashFailure(error); }
+}
+
+/** @param {AbortSignal | undefined} signal */
+function createHashCheckpoint(signal) {
+  let resumedAt = typeof document === "undefined" ? 0 : performance.now();
+  return async () => {
+    if (signal?.aborted) throw new BeatSaverVendorError("aborted", "BeatSaver operation was cancelled");
+    if (typeof document !== "undefined" && performance.now() - resumedAt >= 8) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      resumedAt = performance.now();
+      if (signal?.aborted) throw new BeatSaverVendorError("aborted", "BeatSaver operation was cancelled");
+    }
+  };
+}
+/** @param {Sha1} hasher @param {Uint8Array} bytes @param {() => Promise<void>} checkpoint */
+async function updateSha1Chunks(hasher, bytes, checkpoint) {
+  for (let offset = 0; offset < bytes.byteLength; offset += 64 * 1024) {
+    hasher.update(bytes.subarray(offset, offset + 64 * 1024));
+    await checkpoint();
+  }
+  await checkpoint();
+}
+
 /**
  * Compute the BeatSaver/SongCore map hash. The stream starts with the raw
  * downloaded Info.dat bytes. For v4 it then contains audioDataFilename bytes,
@@ -108,13 +141,17 @@ export function sha1ArchiveHex(bytes) {
  * including repeated shared references. Legacy v2/v3 sequencing is unchanged.
  *
  * @param {BeatSaverSourceBundle} source Safe source bundle.
+ * @param {{signal?: AbortSignal}} [options]
  * @returns {Promise<string>} Lowercase provider map hash.
  */
-export async function computeBeatSaverMapHash(source) {
+export async function computeBeatSaverMapHash(source, options = {}) {
   try {
     const hasher = new Sha1();
-    hasher.update(source.readEntry(source.manifest.infoPath));
-    for (const path of source.manifest.hashInputPaths) hasher.update(source.readEntry(path));
+    // Snapshot the entire ordered stream before the first host gap. In particular,
+    // v4 shared lightshow references remain repeated, never deduplicated.
+    const inputs = [source.manifest.infoPath, ...source.manifest.hashInputPaths].map((path) => source.readEntry(path).slice());
+    const checkpoint = createHashCheckpoint(options.signal);
+    for (const bytes of inputs) await updateSha1Chunks(hasher, bytes, checkpoint);
     return hasher.digestHex();
   } catch (error) {
     if (error instanceof BeatSaverVendorError) throw error;

@@ -1,6 +1,6 @@
 // @ts-check
 
-import { computeBeatSaverMapHash, inspectBeatSaverArchive, rebuildSourceFromEntries, sha1ArchiveHex } from "./archive.js";
+import { computeBeatSaverMapHash, inspectBeatSaverArchive, rebuildSourceFromEntries, sha1ArchiveHexCooperative } from "./archive.js";
 import { BeatSaverVendorError, toBeatSaverVendorError } from "./errors.js";
 import { buildLatestParameters, buildSearchParameters, normalizeMap, normalizeMapCollection, selectVersion } from "./normalize.js";
 import { BeatSaverTransport } from "./transport.js";
@@ -94,9 +94,10 @@ export class AeroBeatSaverVendorService {
       this.state.lastMapId = map.mapId;
       const bytes = await this.transport.getBytes(new URL(version.downloadUrl), { signal: options.signal, onProgress: options.onProgress, maxBytes: this.maxDownloadBytes });
       options.signal?.throwIfAborted();
-      const archiveSha1 = sha1ArchiveHex(bytes);
+      const archiveSha1 = await sha1ArchiveHexCooperative(bytes, { signal: options.signal });
       const source = await inspectBeatSaverArchive(bytes, { limits: this.archiveLimits });
-      const sourceHash = await computeBeatSaverMapHash(source);
+      const sourceHash = await computeBeatSaverMapHash(source, { signal: options.signal });
+      options.signal?.throwIfAborted();
       if (sourceHash !== version.hash) {
         throw new BeatSaverVendorError("integrity", "BeatSaver map-content hash does not match selected provider version", {
           details: { expectedHash: version.hash, actualHash: sourceHash, archiveSha1, mapId: map.mapId }
@@ -118,10 +119,11 @@ export class AeroBeatSaverVendorService {
       options.signal?.throwIfAborted();
       const bytes = await inputBytes(input);
       if (bytes.byteLength > this.maxDownloadBytes) throw new BeatSaverVendorError("archive", "Local BeatSaver archive exceeds byte limit", { details: { size: bytes.byteLength, maximum: this.maxDownloadBytes } });
-      const archiveSha1 = sha1ArchiveHex(bytes);
+      const archiveSha1 = await sha1ArchiveHexCooperative(bytes, { signal: options.signal });
       options.signal?.throwIfAborted();
       const source = await inspectBeatSaverArchive(bytes, { limits: this.archiveLimits });
-      const sourceHash = await computeBeatSaverMapHash(source);
+      const sourceHash = await computeBeatSaverMapHash(source, { signal: options.signal });
+      options.signal?.throwIfAborted();
       return Object.freeze({ providerId: "beatsaver", sourceHash, archiveSha1, source });
     });
   }
